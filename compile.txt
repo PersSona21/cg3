@@ -1,0 +1,4 @@
+cmake --preset debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build build-debug --parallel
+
+./build-debug/vulkan-starter-app 
