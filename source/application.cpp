@@ -1,7 +1,7 @@
 #include "application.hpp"
 
+#include <array>
 #include <cmath>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -9,6 +9,7 @@
 #include <imgui.h>
 
 #include "mat4.hpp"
+#include "model_assets.hpp"
 
 namespace application {
 
@@ -16,17 +17,8 @@ namespace {
 
 using graphics::internal::context;
 
-struct Vertex {
-	float pos[3];
-	float normal[3];
-};
-
-constexpr uint32_t N = 50; // вершин в каждом основании
-
-VkBuffer vertex_buffer = VK_NULL_HANDLE;
-VmaAllocation vertex_allocation = nullptr;
-VkBuffer index_buffer = VK_NULL_HANDLE;
-VmaAllocation index_allocation = nullptr;
+constexpr uint32_t N = 50; // сегментов по окружности
+ModelAssets assets;
 uint32_t index_count = 0;
 
 VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
@@ -40,11 +32,11 @@ struct alignas(16) SceneUniforms {
 	float light_direction[4]{ 0.0f, 0.0f, 0.0f, 1.0f }; // xyz — направление лучей, w — интенсивность
 	float light_color[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
 	float ambient[4]{ 1.0f, 1.0f, 1.0f, 0.15f };       // rgb и интенсивность фонового света
-	float albedo[4]{ 0.25f, 0.55f, 0.85f, 1.0f };
 	float specular[4]{ 0.7f, 0.7f, 0.7f, 24.0f };      // rgb блика и показатель степени
 };
-static_assert(sizeof(SceneUniforms) == 224);
+static_assert(sizeof(SceneUniforms) == 208);
 SceneUniforms scene;
+uint32_t uniform_stride = 0;
 VkBuffer uniform_buffer = VK_NULL_HANDLE;
 VmaAllocation uniform_allocation = nullptr;
 VkDescriptorSetLayout scene_layout = VK_NULL_HANDLE;
@@ -59,104 +51,81 @@ float camera_rotation[3] = {};
 float light_azimuth = 60.0f;
 float light_elevation = -15.0f;
 
-// Преобразование цилиндра в мировые координаты.
-const float default_position[3] = { 0.0f, 0.0f, 0.0f };
-const float default_rotation[3] = { 20.0f, 30.0f, 0.0f };
-const float default_scale[3] = { 1.0f, 1.0f, 1.0f };
+struct Transform {
+	float position[3]{};
+	float rotation_deg[3]{ 20.0f, 30.0f, 0.0f };
+	float scale_xyz[3]{ 1.0f, 1.0f, 1.0f };
+};
 
-float position[3] = { 0.0f, 0.0f, 0.0f };
-float rotation_deg[3] = { 20.0f, 30.0f, 0.0f };
-float scale_xyz[3] = { 1.0f, 1.0f, 1.0f };
+constexpr std::array default_transforms = {
+	Transform{ .position = { -1.4f, 0.0f, 0.0f } },
+	Transform{ .position = {  1.4f, 0.0f, 0.0f }, .rotation_deg = { 55.0f, -30.0f, 0.0f } },
+};
+auto transforms = default_transforms;
+int selected_model = 0;
 
-// Цилиндр: ось вдоль Y, радиус 1, высота 2.
-// Раздельные кольца дают радиальные нормали на стенке и осевые на крышках.
-//   [0, N)      верхнее кольцо боковой стенки
-//   [N, 2N)     нижнее кольцо боковой стенки
-//   [2N, 3N)    верхнее кольцо крышки, 3N - центр верхней крышки
-//   [3N+1, 4N+1) нижнее кольцо крышки, 4N+1 - центр нижней крышки
 void buildCylinder(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices) {
-	auto sideRing = [&](float y) {
-		for (uint32_t i = 0; i < N; ++i) {
-			const float a = 2.0f * m3d::pi * float(i) / float(N);
-			const float x = std::cos(a), z = std::sin(a);
-			vertices.push_back({ { x, y, z }, { x, 0.0f, z } });
+	// На шве первая и последняя вершины совпадают в пространстве, но имеют разные U.
+	for (uint32_t i = 0; i <= N; ++i) {
+		const float a = 2.0f * m3d::pi * (float(i % N) / N - 0.25f);
+		const float x = std::cos(a), z = std::sin(a);
+		const float u = 1.0f - float(i) / N;
+		vertices.push_back({ { x,  1.0f, z }, { x, 0, z }, { u, 0 } });
+		vertices.push_back({ { x, -1.0f, z }, { x, 0, z }, { u, 1 } });
+		if (i < N) {
+			const uint32_t top = 2 * i;
+			indices.insert(indices.end(), { top, top + 2, top + 3, top, top + 3, top + 1 });
 		}
-	};
-
-	sideRing(1.0f);
-	sideRing(-1.0f);
+	}
 	for (float y : { 1.0f, -1.0f }) {
+		const uint32_t center = uint32_t(vertices.size());
+		vertices.push_back({ { 0, y, 0 }, { 0, y, 0 }, { 0.5f, 0.5f } });
 		for (uint32_t i = 0; i < N; ++i) {
-			vertices.push_back({ { vertices[i].pos[0], y, vertices[i].pos[2] },
-			                     { 0.0f, y, 0.0f } });
+			const float x = vertices[2 * i].pos[0], z = vertices[2 * i].pos[2];
+			vertices.push_back({ { x, y, z }, { 0, y, 0 }, { (1 + x) * 0.5f, (1 + y * z) * 0.5f } });
+			const uint32_t a = center + 1 + i, b = center + 1 + (i + 1) % N;
+			if (y > 0) indices.insert(indices.end(), { center, b, a });
+			else       indices.insert(indices.end(), { center, a, b });
 		}
-		vertices.push_back({ { 0.0f, y, 0.0f }, { 0.0f, y, 0.0f } });
 	}
-
-	const uint32_t top_center = 3 * N;
-	const uint32_t bottom_center = 4 * N + 1;
-
-	for (uint32_t i = 0; i < N; ++i) {
-		const uint32_t j = (i + 1) % N;
-
-		// боковая грань
-		indices.insert(indices.end(), { i, j, N + j, i, N + j, N + i });
-		// верхняя крышка
-		indices.insert(indices.end(), { top_center, 2 * N + j, 2 * N + i });
-		// нижняя крышка
-		indices.insert(indices.end(), { bottom_center, 3 * N + 1 + i, 3 * N + 1 + j });
-	}
-}
-
-bool createBuffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage,
-                  VkBuffer& buffer, VmaAllocation& allocation) {
-	const VkBufferCreateInfo buffer_info = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		.size = size,
-		.usage = usage,
-		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-	};
-
-	const VmaAllocationCreateInfo allocation_info = {
-		.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-		         VMA_ALLOCATION_CREATE_MAPPED_BIT,
-		.usage = VMA_MEMORY_USAGE_AUTO,
-	};
-
-	VmaAllocationInfo info{};
-	if (vmaCreateBuffer(context.allocator, &buffer_info, &allocation_info,
-	                    &buffer, &allocation, &info) != VK_SUCCESS) {
-		return false;
-	}
-
-	std::memcpy(info.pMappedData, data, size_t(size));
-	return vmaFlushAllocation(context.allocator, allocation, 0, VK_WHOLE_SIZE) == VK_SUCCESS;
 }
 
 bool createSceneResources() {
-	if (!createBuffer(&scene, sizeof(scene), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-	                  uniform_buffer, uniform_allocation)) {
-		return false;
-	}
+	VkPhysicalDeviceProperties properties{};
+	vkGetPhysicalDeviceProperties(context.physical_device, &properties);
+	const VkDeviceSize alignment = properties.limits.minUniformBufferOffsetAlignment;
+	uniform_stride = uint32_t((sizeof(scene) + alignment - 1) / alignment * alignment);
+	const VkBufferCreateInfo buffer_info = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = transforms.size() * uniform_stride, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+	};
+	const VmaAllocationCreateInfo host_memory = {
+		.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+		.usage = VMA_MEMORY_USAGE_AUTO,
+	};
+	if (vmaCreateBuffer(context.allocator, &buffer_info, &host_memory, &uniform_buffer,
+	                    &uniform_allocation, nullptr) != VK_SUCCESS) return false;
 
-	const VkDescriptorSetLayoutBinding binding = {
-		.binding = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.descriptorCount = 1,
-		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+	const VkDescriptorSetLayoutBinding bindings[] = {
+		{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+		{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
 	};
 	const VkDescriptorSetLayoutCreateInfo layout = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 1, .pBindings = &binding,
+		.bindingCount = 2, .pBindings = bindings,
 	};
 	if (vkCreateDescriptorSetLayout(context.device, &layout, nullptr, &scene_layout) != VK_SUCCESS) {
 		return false;
 	}
 
-	const VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 };
+	const VkDescriptorPoolSize sizes[] = {
+		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 },
+		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+	};
 	const VkDescriptorPoolCreateInfo pool = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		.maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size,
+		.maxSets = 1, .poolSizeCount = 2, .pPoolSizes = sizes,
 	};
 	if (vkCreateDescriptorPool(context.device, &pool, nullptr, &scene_pool) != VK_SUCCESS) {
 		return false;
@@ -169,13 +138,20 @@ bool createSceneResources() {
 		return false;
 	}
 	const VkDescriptorBufferInfo buffer = { uniform_buffer, 0, sizeof(scene) };
-	const VkWriteDescriptorSet write = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = scene_set, .dstBinding = 0, .descriptorCount = 1,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.pBufferInfo = &buffer,
+	const VkDescriptorImageInfo image = { assets.sampler, assets.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	const VkWriteDescriptorSet writes[] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = scene_set, .dstBinding = 0, .descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &buffer,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = scene_set, .dstBinding = 1, .descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image,
+		},
 	};
-	vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+	vkUpdateDescriptorSets(context.device, 2, writes, 0, nullptr);
 	return true;
 }
 
@@ -241,13 +217,15 @@ bool createPipeline() {
 		  .offset = offsetof(Vertex, pos) },
 		{ .location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,
 		  .offset = offsetof(Vertex, normal) },
+		{ .location = 2, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT,
+		  .offset = offsetof(Vertex, uv) },
 	};
 
 	const VkPipelineVertexInputStateCreateInfo vertex_input = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
 		.vertexBindingDescriptionCount = 1,
 		.pVertexBindingDescriptions = &binding,
-		.vertexAttributeDescriptionCount = 2,
+		.vertexAttributeDescriptionCount = 3,
 		.pVertexAttributeDescriptions = attributes,
 	};
 
@@ -348,17 +326,20 @@ bool createPipeline() {
 	return ok;
 }
 
+m3d::Mat4 modelMatrix(const Transform& transform) {
+	using namespace m3d;
+	Mat4 model = scale(transform.scale_xyz[0], transform.scale_xyz[1], transform.scale_xyz[2]);
+	model = mul(rotateX(radians(transform.rotation_deg[0])), model);
+	model = mul(rotateY(radians(transform.rotation_deg[1])), model);
+	model = mul(rotateZ(radians(transform.rotation_deg[2])), model);
+	return mul(translate(transform.position[0], transform.position[1], transform.position[2]), model);
+}
+
 void updateSceneUniforms() {
 	using namespace m3d;
 
 	const float aspect = float(context.swapchain_extent.width) /
 	                     float(context.swapchain_extent.height);
-
-	Mat4 model = scale(scale_xyz[0], scale_xyz[1], scale_xyz[2]);
-	model = mul(rotateX(radians(rotation_deg[0])), model);
-	model = mul(rotateY(radians(rotation_deg[1])), model);
-	model = mul(rotateZ(radians(rotation_deg[2])), model);
-	scene.model = mul(translate(position[0], position[1], position[2]), model);
 
 	// View — обратная к преобразованию камеры T * Rz * Ry * Rx.
 	const Mat4 rotation = mul(rotateX(radians(-camera_rotation[0])),
@@ -391,15 +372,8 @@ bool initialize() {
 	buildCylinder(vertices, indices);
 	index_count = uint32_t(indices.size());
 
-	if (!createBuffer(vertices.data(), vertices.size() * sizeof(Vertex),
-	                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertex_buffer, vertex_allocation)) {
-		std::cerr << "Failed to create vertex buffer\n";
-		return false;
-	}
-
-	if (!createBuffer(indices.data(), indices.size() * sizeof(uint32_t),
-	                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT, index_buffer, index_allocation)) {
-		std::cerr << "Failed to create index buffer\n";
+	if (!assets.upload(vertices, indices, "pic.png")) {
+		std::cerr << "Failed to upload cylinder geometry or pic.png\n";
 		return false;
 	}
 
@@ -420,17 +394,14 @@ void shutdown() {
 	vkDestroyDescriptorSetLayout(context.device, scene_layout, nullptr);
 	if (uniform_buffer != VK_NULL_HANDLE)
 		vmaDestroyBuffer(context.allocator, uniform_buffer, uniform_allocation);
-	if (index_buffer != VK_NULL_HANDLE)
-		vmaDestroyBuffer(context.allocator, index_buffer, index_allocation);
-	if (vertex_buffer != VK_NULL_HANDLE)
-		vmaDestroyBuffer(context.allocator, vertex_buffer, vertex_allocation);
+	assets.destroy();
 }
 
 void update([[maybe_unused]] double time) {
 	constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
 	ImGui::SetNextWindowPos(ImVec2(16, 16), ImGuiCond_FirstUseEver);
 	ImGui::SetNextWindowSize(ImVec2(360, 235), ImGuiCond_FirstUseEver);
-	if (ImGui::Begin("Cylinder - Lab 2") && ImGui::BeginTabBar("Controls")) {
+	if (ImGui::Begin("Cylinders - Lab 3") && ImGui::BeginTabBar("Controls")) {
 		if (ImGui::BeginTabItem("Camera")) {
 			ImGui::SliderFloat3("Position", camera_position, -20.0f, 20.0f, "%.2f");
 			ImGui::SliderFloat3("Rotation", camera_rotation, -180.0f, 180.0f, "%.0f deg");
@@ -464,22 +435,20 @@ void update([[maybe_unused]] double time) {
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Material")) {
-			ImGui::ColorEdit3("Albedo", scene.albedo);
+			ImGui::TextUnformatted("Albedo: pic.png");
 			ImGui::ColorEdit3("Specular color", scene.specular);
 			ImGui::SliderFloat("Shininess", &scene.specular[3], 1.0f, 128.0f, "%.0f", clamp);
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Transform")) {
-			ImGui::SliderFloat3("Object position", position, -3.0f, 3.0f);
-			ImGui::SliderFloat3("Object rotation", rotation_deg, -180.0f, 180.0f, "%.0f deg");
-			ImGui::SliderFloat3("Scale", scale_xyz, 0.1f, 3.0f, "%.2f", clamp);
-			if (ImGui::Button("Reset transform")) {
-				for (int i = 0; i < 3; ++i) {
-					position[i] = default_position[i];
-					rotation_deg[i] = default_rotation[i];
-					scale_xyz[i] = default_scale[i];
-				}
-			}
+			ImGui::RadioButton("Cylinder 1", &selected_model, 0);
+			ImGui::SameLine();
+			ImGui::RadioButton("Cylinder 2", &selected_model, 1);
+			auto& transform = transforms[selected_model];
+			ImGui::SliderFloat3("Object position", transform.position, -3.0f, 3.0f);
+			ImGui::SliderFloat3("Object rotation", transform.rotation_deg, -180.0f, 180.0f, "%.0f deg");
+			ImGui::SliderFloat3("Scale", transform.scale_xyz, 0.1f, 3.0f, "%.2f", clamp);
+			if (ImGui::Button("Reset transform")) transform = default_transforms[selected_model];
 			ImGui::EndTabItem();
 		}
 		ImGui::EndTabBar();
@@ -532,17 +501,22 @@ void render(const graphics::internal::FrameData& fd) {
 	vkCmdSetScissor(cb, 0, 1, &scissor);
 
 	const VkDeviceSize offset = 0;
-	vkCmdBindVertexBuffers(cb, 0, 1, &vertex_buffer, &offset);
-	vkCmdBindIndexBuffer(cb, index_buffer, 0, VK_INDEX_TYPE_UINT32);
+	vkCmdBindVertexBuffers(cb, 0, 1, &assets.vertices.handle, &offset);
+	vkCmdBindIndexBuffer(cb, assets.indices.handle, 0, VK_INDEX_TYPE_UINT32);
 
 	// prepare() уже дождался fence предыдущего кадра: uniform-буфер можно обновлять.
 	updateSceneUniforms();
-	if (vmaCopyMemoryToAllocation(context.allocator, &scene, uniform_allocation, 0, sizeof(scene)) == VK_SUCCESS) {
+	for (uint32_t i = 0; i < transforms.size(); ++i) {
+		const uint32_t dynamic_offset = i * uniform_stride;
+		scene.model = modelMatrix(transforms[i]);
+		if (vmaCopyMemoryToAllocation(context.allocator, &scene, uniform_allocation,
+		                              dynamic_offset, sizeof(scene)) != VK_SUCCESS) {
+			std::cerr << "Failed to update scene uniform buffer\n";
+			break;
+		}
 		vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-		                        0, 1, &scene_set, 0, nullptr);
+		                        0, 1, &scene_set, 1, &dynamic_offset);
 		vkCmdDrawIndexed(cb, index_count, 1, 0, 0, 0);
-	} else {
-		std::cerr << "Failed to update scene uniform buffer\n";
 	}
 
 	vkCmdEndRenderPass(cb);

@@ -667,6 +667,24 @@ bool initialize(GLFWwindow* const window) {
 	return true;
 }
 
+// Используется при загрузке ресурсов до начала цикла отрисовки.
+bool submitImmediate(const std::function<void(VkCommandBuffer)>& record) {
+	const VkCommandBufferBeginInfo begin = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+	if (vkBeginCommandBuffer(vk_command_buffer, &begin) != VK_SUCCESS) return false;
+	record(vk_command_buffer);
+	if (vkEndCommandBuffer(vk_command_buffer) != VK_SUCCESS) return false;
+
+	const VkSubmitInfo submit = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1, .pCommandBuffers = &vk_command_buffer,
+	};
+	return vkQueueSubmit(context.graphics_queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+	       vkQueueWaitIdle(context.graphics_queue) == VK_SUCCESS;
+}
+
 void shutdown() {
 	vkQueueWaitIdle(context.graphics_queue);
 

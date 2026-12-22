@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 #include <vulkan/vulkan_core.h>
 
@@ -33,6 +34,7 @@ struct FrameData {
 extern Context context;
 
 bool initialize(GLFWwindow* const window);
+bool submitImmediate(const std::function<void(VkCommandBuffer)>& record);
 void shutdown();
 
 void resize(uint32_t width, uint32_t height);
